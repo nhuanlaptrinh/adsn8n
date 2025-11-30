@@ -1,0 +1,1738 @@
+{
+  "name": "Facebook Ads Auto Scale & Optimize (Final Fix)",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "https://graph.facebook.com/v24.0/act_1353441666259638/campaigns",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name,status,daily_budget,insights.date_preset(maximum){spend,actions},adsets{id,name,status,daily_budget,insights.date_preset(maximum){spend,actions},ads{id,name,creative{effective_object_story_id}}}"
+            },
+            {
+              "name": "limit",
+              "value": "1000"
+            },
+            {
+              "name": "filtering",
+              "value": "[{\"field\":\"spend\",\"operator\":\"LESS_THAN\",\"value\":100000}]"
+            },
+            {
+              "name": "access_token",
+              "value": "YOUR_ACCESS_TOKEN_HERE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "829eba90-15a9-4bc8-bc20-e53cba43ee96",
+      "name": "Lấy dữ liệu Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        -672,
+        160
+      ],
+      "notesInFlow": true,
+      "notes": "Thay YOUR_TOKEN và ID tài khoản QC"
+    },
+    {
+      "parameters": {
+        "jsCode": "// CẤU HÌNH\nconst TY_GIA = 1;\nconst NGUONG_CPA = 20000;\n\n// Hàm lấy số lượng action từ mảng actions của FB\nfunction getActionCount(actions, typeList) {\n  if (!actions || !Array.isArray(actions)) return 0;\n  let count = 0;\n  for (const action of actions) {\n    if (typeList.includes(action.action_type)) {\n      count += parseInt(action.value);\n    }\n  }\n  return count;\n}\n\n// Danh sách action keys\nconst COMMENT_KEYS = ['comment', 'post_comment', 'post'];\nconst MESSAGING_KEYS = ['onsite_conversion.messaging_conversation_started_7d', 'onsite_conversion.total_messaging_connection'];\n\nconst campaigns = $input.all()[0].json.data || [];\n\n// KHỞI TẠO CÁC LUỒNG OUTPUT\nlet outputToSheet = [];      // Campaign có 2-3 nhóm tốt -> Lưu ID bài quảng cáo\nlet outputToScale = [];      // Campaign có 1 nhóm tốt -> Nhân bản\nlet outputAdSetTurnOff = []; // Nhóm CPA > 7k hoặc nhóm cũ sau khi scale -> Tắt trên FB\nlet outputCampTurnOff = [];  // Chiến dịch CPA > 7k -> Tắt Campaign\nlet outputToDB = [];         // Lưu thông tin các nhóm bị tắt vào DB để check lại sau\n\nfor (const camp of campaigns) {\n  \n  // ------------------------------------------------------\n  // 1. TÍNH TOÁN CPA CẤP CAMPAIGN (LOGIC MỚI)\n  // ------------------------------------------------------\n  let campCpa = 0;\n  const campInsights = camp.insights ? camp.insights.data[0] : null;\n  \n  if (campInsights) {\n      const campSpend = parseFloat(campInsights.spend || 0);\n      const campComments = getActionCount(campInsights.actions, COMMENT_KEYS);\n      const campMessages = getActionCount(campInsights.actions, MESSAGING_KEYS);\n      const campTotalActions = campComments + campMessages;\n      \n      campCpa = (campTotalActions > 0) ? (campSpend * TY_GIA) / campTotalActions : (campSpend > 0 ? 999999 : 0);\n      \n      // NẾU CAMPAIGN > 7K -> THÊM VÀO DANH SÁCH TẮT CAMPAIGN\n      if (campCpa > NGUONG_CPA && camp.status === 'ACTIVE') {\n          outputCampTurnOff.push({\n              json: {\n                  campaign_id: camp.id,\n                  campaign_name: camp.name,\n                  cpa: campCpa,\n                  reason:`Campaign CPA > ${NGUONG_CPA}`,\n                  timestamp: new Date().toISOString()\n              }\n          });\n      }\n  }\n\n  // ------------------------------------------------------\n  // 2. TÍNH TOÁN CẤP ADSET (LOGIC CŨ)\n  // ------------------------------------------------------\n  if (!camp.adsets || !camp.adsets.data) continue;\n\n  let goodAdsets = []; // Danh sách nhóm tốt trong campaign này\n  \n  for (const adset of camp.adsets.data) {\n    const insights = adset.insights ? adset.insights.data[0] : null;\n    \n    if (insights) {\n      const spend = parseFloat(insights.spend || 0);\n      const comments = getActionCount(insights.actions, COMMENT_KEYS);\n      const messages = getActionCount(insights.actions, MESSAGING_KEYS);\n      const totalActions = comments + messages;\n      \n      let cpa = (totalActions > 0) ? (spend * TY_GIA) / totalActions : (spend > 0 ? 999999 : 0);\n      adset.calculated_cpa = cpa;\n\n      // LOGIC 1: CPA > 7k và đang ACTIVE -> Đưa vào danh sách cần TẮT ADSET\n      if (cpa > NGUONG_CPA && adset.status === 'ACTIVE') {\n        const turnOffData = {\n          adset_id: adset.id,\n          adset_name: adset.name,\n          cpa: cpa,\n          reason: `AdSet CPA cao > ${NGUONG_CPA}`,\n          timestamp: new Date().toISOString()\n        };\n        \n        outputAdSetTurnOff.push({ json: turnOffData });\n        outputToDB.push({ json: { ...turnOffData, status_recorded: 'PAUSED_BY_AI', type: 'adset' } });\n      }\n\n      // LOGIC 2: CPA < 7k -> Đưa vào danh sách nhóm TỐT tạm thời\n      if (cpa > 0 && cpa < NGUONG_CPA) {\n        goodAdsets.push(adset);\n      }\n    }\n  }\n\n  // ------------------------------------------------------\n  // 3. LOGIC XỬ LÝ NHÂN BẢN/GHI SHEET (Dựa trên số lượng nhóm tốt)\n  // ------------------------------------------------------\n  const countGood = goodAdsets.length;\n\n  // CASE A: Campaign có 2 hoặc 3 nhóm tốt -> Dán ID bài quảng cáo (Ad ID) lên Sheet\n  if (countGood >= 2 && countGood <= 3) {\n    for (const gAdset of goodAdsets) {\n      \n      // --- LẤY POST ID ---\n      let postID = 'No Post ID Found';\n      \n      if (gAdset.ads && gAdset.ads.data && gAdset.ads.data.length > 0) {\n          const adData = gAdset.ads.data[0];\n          if (adData.creative && adData.creative.effective_object_story_id) {\n              postID = adData.creative.effective_object_story_id;\n          } else if (adData.creative && adData.creative.object_story_id) {\n              postID = adData.creative.object_story_id;\n          } else {\n              postID = adData.id;\n          }\n      }\n      \n      outputToSheet.push({\n        json: {\n          campaign_id: camp.id,\n          campaign_name: camp.name,\n          adset_id: gAdset.id,\n          adset_name: gAdset.name,\n          cpa: gAdset.calculated_cpa,\n          post_id: postID, \n          note: 'Camp ổn định (2-3 nhóm tốt)'\n        }\n      });\n    }\n  }\n\n  // CASE B: Campaign có đúng 1 nhóm tốt -> Nhân bản nhóm đó & Tắt nhóm cũ\n  // if (countGood === 1) {\n  //   const target = goodAdsets[0];\n    \n  //   outputToScale.push({\n  //     json: {\n  //       adset_id: target.id,\n  //       adset_name: target.name,\n  //       cpa: target.calculated_cpa,\n  //       campaign_name: camp.name\n  //     }\n  //   });\n    \n  //   const turnOffData = {\n  //      adset_id: target.id,\n  //      adset_name: target.name,\n  //      cpa: target.calculated_cpa,\n  //      reason: 'Tắt nhóm gốc để Scale (Nhân bản)',\n  //      timestamp: new Date().toISOString()\n  //   };\n  //   outputAdSetTurnOff.push({ json: turnOffData });\n  // }\n}\n\nreturn {\n  report_sheet: outputToSheet,\n  action_turn_off_adset: outputAdSetTurnOff,\n  action_turn_off_campaign: outputCampTurnOff, // Output Mới: Danh sách Campaign cần tắt\n  action_scale: outputToScale,\n  save_to_db: outputToDB\n};"
+      },
+      "id": "804c5f21-3a2a-417c-ba44-0aba2ab1060d",
+      "name": "Phân Loại & Xử Lý Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        160
+      ],
+      "output": [
+        "report_sheet",
+        "action_turn_off_adset",
+        "action_turn_off_campaign",
+        "action_scale",
+        "save_to_db"
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $json.json.adset_id }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "PAUSED"
+            },
+            {
+              "name": "access_token",
+              "value": "YOUR_ACCESS_TOKEN_HERE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f9f21305-ec13-4f6b-981d-a9d83b616c92",
+      "name": "Tắt AdSet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        432,
+        64
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $json.adset_id }}/copies",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "deep_copy",
+              "value": "false"
+            },
+            {
+              "name": "status_option",
+              "value": "PAUSED"
+            },
+            {
+              "name": "number_of_copies",
+              "value": "3"
+            },
+            {
+              "name": "access_token",
+              "value": "EAAWW20z8GUQBQLIa9xhnAlUhb9HtlTMASHc9BgZBTZClV2JO8ZBl41hEs5lDxcccYTvRkcVmG8MNRZAmjpJbbZBw8AkFqAc0KfOr1BgTj6ZCjJxueaYvdPhofiv13sN7C0wGVz94DrhzY56T4MhBjjewCqB1t3sKcxcfFEBRo6drwxFsjxTwfQIBd8EgmOu1uPIIx395qrilL24R2AdDemb6Q1ZAp1R7I917xyL65IdlySW1Flz2VeEXLTpkmm7HrUAZCSJebrHSXNJt0RJIdp9wnDmfUavIq8KLFi0SJ3kZD"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f4cdd3ca-1c97-44e2-a537-1b5afb434a32",
+      "name": "Nhân bản (Tạo bản nháp)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        208,
+        432
+      ],
+      "disabled": true,
+      "notes": "Tạo bản sao ở trạng thái PAUSED trước để set giờ chạy sau đó mới bật."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tách các ID nhóm mới tạo ra để xử lý từng cái\nconst results = [];\nconst data = $input.all();\n\nfor (const item of data) {\n  // API trả về { copies: ['id1', 'id2', 'id3'] }\n  if (item.json.copies && Array.isArray(item.json.copies)) {\n    for (const newId of item.json.copies) {\n      results.push({\n        json: {\n          new_adset_id: newId,\n          source_adset_id: item.json.adset_id // ID gốc để tracking nếu cần\n        }\n      });\n    }\n  }\n}\n\nreturn results;"
+      },
+      "id": "dea18fcb-08af-411b-839b-9399ee489b1c",
+      "name": "Tách ID nhóm mới",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        432
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tính toán thời gian 16:33 ngày mai\nconst now = new Date();\nconst tomorrow = new Date(now);\ntomorrow.setDate(now.getDate() + 1);\ntomorrow.setHours(16, 33, 0, 0);\n\n// Chuyển sang Unix Timestamp (seconds) cho Facebook API\nconst scheduledTime = Math.floor(tomorrow.getTime() / 1000);\n\nreturn {\n  json: {\n    ...$input.item.json,\n    start_time_unix: scheduledTime\n  }\n};"
+      },
+      "id": "f68b94e0-8359-42e7-89e2-d0c40e3fd8eb",
+      "name": "Tính giờ (16h33 Mai)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        432
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $json.new_adset_id }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "start_time",
+              "value": "={{ $json.start_time_unix }}"
+            },
+            {
+              "name": "status",
+              "value": "ACTIVE"
+            },
+            {
+              "name": "access_token",
+              "value": "YOUR_ACCESS_TOKEN_HERE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "9e259c90-6180-434f-88cc-7caa81490d98",
+      "name": "Set Lịch & Bật Nhóm Mới",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        880,
+        432
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v24.0/{{ $json.json.campaign_id }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "PAUSED"
+            },
+            {
+              "name": "access_token",
+              "value": "YOUR_ACCESS_TOKEN_HERE"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "0d656ae3-8964-49d1-822e-e6deabf7f83b",
+      "name": "Tắt Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        240,
+        256
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -896,
+        160
+      ],
+      "id": "6d5a5b39-d066-458b-a410-2c674ffb7e24",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1B3HpvLpQ31eeCENm-pwaGskX3IJuZX7o9qZqascNqGk",
+          "mode": "list",
+          "cachedResultName": "creative IDs",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1B3HpvLpQ31eeCENm-pwaGskX3IJuZX7o9qZqascNqGk/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "campaign ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1B3HpvLpQ31eeCENm-pwaGskX3IJuZX7o9qZqascNqGk/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "campaign_name": "={{ $json.json.campaign_name }}",
+            "ad_set_name": "={{ $json.json.adset_name }}",
+            "ads": "={{ $json.json.post_id.split('_')[1] }}",
+            "campaign_id": "={{ $json.json.campaign_id }}",
+            "ad_set_id": "={{ $json.json.adset_id }}"
+          },
+          "matchingColumns": [
+            "campaign_id"
+          ],
+          "schema": [
+            {
+              "id": "campaign_id",
+              "displayName": "campaign_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "campaign_name",
+              "displayName": "campaign_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ad_set_id",
+              "displayName": "ad_set_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ad_set_name",
+              "displayName": "ad_set_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ads",
+              "displayName": "ads",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "ddd6c777-0744-4f3c-a154-80f18fef6e45",
+      "name": "Ghi ID Bài QC vào Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        -128
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "6OXtsxBJsYceYIhb",
+          "name": "multimodal"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "report_sheet",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -128
+      ],
+      "id": "08f3e81c-20a0-4988-92be-47ae015ab062",
+      "name": "Split Out"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d63935aa-6177-4b67-8e92-f74ba1031047",
+              "name": "report_sheet",
+              "value": "={{ $json.report_sheet }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -224,
+        -128
+      ],
+      "id": "ad0bb2ca-2552-414e-8327-22ec2b6d5afc",
+      "name": "Campain có nhiều nhóm tốt"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e9fa81cb-ddd9-4f0a-9aa7-c7e20f1c6ed2",
+              "name": "action_turn_off_adset",
+              "value": "={{ $json.action_turn_off_adset }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -224,
+        64
+      ],
+      "id": "a8b7ab1d-6f33-4718-9695-638afe9abad0",
+      "name": "Nhóm có cost/khách cao"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5e152122-eba9-4119-924c-63119ec98a4e",
+              "name": "action_turn_off_campaign",
+              "value": "={{ $json.action_turn_off_campaign }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -224,
+        256
+      ],
+      "id": "feda9c83-b280-41ee-adb6-c3afa56f26b4",
+      "name": "Chiến dịch cần tắt"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "39b5e9c0-85ce-4ed1-b5b8-9f0b6843d32f",
+              "name": "action_scale",
+              "value": "={{ $json.action_scale }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -224,
+        432
+      ],
+      "id": "fa04fef7-36af-40f1-89cb-a6d15328f24f",
+      "name": "Nhóm cần scale"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_turn_off_campaign",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        -16,
+        256
+      ],
+      "id": "073738fb-62cb-47cd-91c5-b03ee5d45704",
+      "name": "Split Out1"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_scale",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        -16,
+        432
+      ],
+      "id": "7a0b138a-350d-4671-b5e6-6279ceaf8d25",
+      "name": "Split Out2"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b592df0b-c564-4454-a0c4-103807b4008d",
+              "leftValue": "={{ $json.json.reason }}",
+              "rightValue": "=Tắt nhóm gốc để Scale (Nhân bản)",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        160,
+        64
+      ],
+      "id": "3ec92522-2e2a-4ea2-b12a-dd8d0bfcfaf9",
+      "name": "Filter"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e9fa81cb-ddd9-4f0a-9aa7-c7e20f1c6ed2",
+              "name": "action_turn_off_adset",
+              "value": "={{ $json.action_turn_off_adset }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -240,
+        640
+      ],
+      "id": "d9df68d6-5609-4ebe-9861-cf3c600cdff1",
+      "name": "Nhóm có cost/khách cao1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b592df0b-c564-4454-a0c4-103807b4008d",
+              "leftValue": "={{ $json.json.reason }}",
+              "rightValue": "=Tắt nhóm gốc để Scale (Nhân bản)",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {
+          "ignoreCase": true
+        }
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        176,
+        640
+      ],
+      "id": "3951286e-65ef-48c5-b8e5-a543721023e7",
+      "name": "Filter1"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_turn_off_adset",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        416,
+        640
+      ],
+      "id": "06117ba2-77ee-4d03-a096-09e09dec46af",
+      "name": "Split Out4"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_turn_off_adset",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        -48,
+        640
+      ],
+      "id": "b370feb5-a96f-43c5-a46e-51a60fdcf673",
+      "name": "Split Out5"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "action_turn_off_adset",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        64
+      ],
+      "id": "7a51e17f-aa62-4e7d-a0d8-6209f6f956ba",
+      "name": "Split Out6"
+    }
+  ],
+  "pinData": {
+    "Lấy dữ liệu Campaign": [
+      {
+        "json": {
+          "data": [
+            {
+              "id": "120237484916160015",
+              "name": "ALT1 - Chiến dịch Scale (1 Nhóm Tốt)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "200000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "150000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "30"
+                      },
+                      {
+                        "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                        "value": "20"
+                      }
+                    ],
+                    "date_start": "2025-11-16",
+                    "date_stop": "2025-11-30"
+                  }
+                ],
+                "paging": {
+                  "cursors": {
+                    "before": "MAZDZD",
+                    "after": "MAZDZD"
+                  }
+                }
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120237485112520015",
+                    "name": "N1 - Nhóm Tốt (Cần Scale)",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "daily_budget": "70000",
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237485112550015",
+                          "name": "B1 - Content Win",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_831819866502308",
+                            "id": "2014446959343634"
+                          }
+                        }
+                      ],
+                      "paging": {
+                        "cursors": {
+                          "before": "QVFIU0N0QVJmcmo0cVVfU0U2S2VjMEhJSUdmcGxvS1hvbXdkVDFZAdEpGMGcyd1hwandkZAFV3SjdGelF0ajBaUHlubnZAOQ2UxMEh3MmcyZAG1QbldJbDNaOU9B",
+                          "after": "QVFIU0N0QVJmcmo0cVVfU0U2S2VjMEhJSUdmcGxvS1hvbXdkVDFZAdEpGMGcyd1hwandkZAFV3SjdGelF0ajBaUHlubnZAOQ2UxMEh3MmcyZAG1QbldJbDNaOU9B"
+                        }
+                      }
+                    },
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "5"
+                            },
+                            {
+                              "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                              "value": "5"
+                            }
+                          ],
+                          "date_start": "2025-11-16",
+                          "date_stop": "2025-11-30"
+                        }
+                      ],
+                      "paging": {
+                        "cursors": {
+                          "before": "MAZDZD",
+                          "after": "MAZDZD"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "id": "120237485112510015",
+                    "name": "N2 - Nhóm Xấu (Cần Tắt)",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "daily_budget": "70000",
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237485112540015",
+                          "name": "B1",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_831819866502308",
+                            "id": "2014446959343634"
+                          }
+                        }
+                      ]
+                    },
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "120000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "2"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "paging": {
+                  "cursors": {
+                    "before": "QVFIU0NJYUk0dmF5RWhUNVE1MzJ0QVBmU1R6ZA2dxZAExwRUhXdm51dnZAIWV9rNC1yS2FPcXJZAME9YOGt2cWdneV9QN19JUUFlemdoMkFMTndZAR3BvTlJ4em9R",
+                    "after": "QVFIU2xpVHRucVhqbWNUN0NqTk9aU09yUWg0bTlsTm1BbTNxN2l3Q0wwUXEybDA5eW1sX1ZALM3cybmVQQkViVE9CNUlWaHBiQS1yOG80NFc5a2VTam5GT3hn"
+                  }
+                }
+              }
+            },
+            {
+              "id": "120236578376560015",
+              "name": "ALT2 - Chiến dịch Report (2 Nhóm Tốt)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "500000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "200000",
+                    "actions": [
+                      {
+                        "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                        "value": "50"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120236578376580015",
+                    "name": "N1 - Nhóm Tốt A",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "50000",
+                          "actions": [
+                            {
+                              "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                              "value": "15"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120236578376570015",
+                          "name": "B1 - Post A",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_831842883166673",
+                            "id": "24744408018575812"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120236578359990015",
+                    "name": "N2 - Nhóm Tốt B",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "60000",
+                          "actions": [
+                            {
+                              "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                              "value": "18"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120236578360010015",
+                          "name": "B1 - Post B",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_99999999999999",
+                            "id": "2014446959343634"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120236578360020015",
+                    "name": "N3 - Nhóm Xấu (Tắt)",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "90000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120236578360030015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120237484916130015",
+              "name": "ALT3 - Kill AdSets (Nhóm Đắt)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "300000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "300000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "10"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120237484916180015",
+                    "name": "N1 - Nhóm Rất Đắt",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "150000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "3"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237484916150015",
+                          "name": "B1",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_831842883166673",
+                            "id": "24744408018575812"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120237484916190015",
+                    "name": "N2 - Nhóm Không Ra Số",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "150000",
+                          "actions": []
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237484916200015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120237555555550015",
+              "name": "ALT4 - Kill Campaign (Tổng CPA > 7k)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "1000000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "800000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "10"
+                      },
+                      {
+                        "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                        "value": "10"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120237555666660015",
+                    "name": "N1 - Nhóm Trung Bình",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "400000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237555777770015"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120237555888880015",
+                    "name": "N2 - Nhóm Kém",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "400000",
+                          "actions": [
+                            {
+                              "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120237555999990015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120238111222330015",
+              "name": "ALT5 - Mixed Case (Phức tạp)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "500000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "100000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "30"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120238111222440015",
+                    "name": "N1 - Tốt (Cần Scale)",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "20000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120238111222550015",
+                          "name": "B1 - Post Win",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_888888888888888",
+                            "id": "24744408018575812"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120238111222660015",
+                    "name": "N2 - Xấu (Cần Tắt)",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "40000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "1"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120238111222770015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120239000111000015",
+              "name": "ALT6 - Scale Simple (1 Good Only)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "200000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "50000",
+                    "actions": [
+                      {
+                        "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                        "value": "10"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120239000222000015",
+                    "name": "N1 - Duy Nhất Tốt",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "50000",
+                          "actions": [
+                            {
+                              "action_type": "onsite_conversion.messaging_conversation_started_7d",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120239000333000015",
+                          "name": "B1",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_777777777777777",
+                            "id": "2014446959343634"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120240111222000015",
+              "name": "ALT7 - Report Max (3 Nhóm Tốt)",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "300000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "90000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "30"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120240111333000015",
+                    "name": "N1 - Tốt 1",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120240111444000015",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321819866502301"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120240111555000015",
+                    "name": "N2 - Tốt 2",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120240111666000015",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321878966502308"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120240111777000015",
+                    "name": "N3 - Tốt 3",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120240111888000015",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321819866888308"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120241888999000015",
+              "name": "ALT8 - Kill Campaign High Budget",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "2000000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "1500000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "5"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120241888999110015",
+                    "name": "N1 - Đốt Tiền",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "1500000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "5"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120241888999220015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120242555666000015",
+              "name": "ALT9 - Scale Variation",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "200000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "100000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "20"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120242555777000015",
+                    "name": "N1 - Active Good",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "40000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "15"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120242555888000015",
+                          "name": "B1",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321819866502999"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120242555999000015",
+                    "name": "N2 - Paused Good (Ignored)",
+                    "status": "PAUSED",
+                    "effective_status": "PAUSED",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "40000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "15"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120242555888000015",
+                          "name": "B1",
+                          "status": "ACTIVE",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321819866502999"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120242556111000015",
+                    "name": "N3 - Active Bad",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "20000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "0"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120242556222000015"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "120243111222000015",
+              "name": "ALT10 - Report Boundary",
+              "status": "ACTIVE",
+              "effective_status": "ACTIVE",
+              "daily_budget": "200000",
+              "insights": {
+                "data": [
+                  {
+                    "spend": "60000",
+                    "actions": [
+                      {
+                        "action_type": "comment",
+                        "value": "20"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "adsets": {
+                "data": [
+                  {
+                    "id": "120243111333000015",
+                    "name": "N1 - Tốt",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120243111444000015",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_321819866502308"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "120243111555000015",
+                    "name": "N2 - Tốt",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "insights": {
+                      "data": [
+                        {
+                          "spend": "30000",
+                          "actions": [
+                            {
+                              "action_type": "comment",
+                              "value": "10"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ads": {
+                      "data": [
+                        {
+                          "id": "120243111666000015",
+                          "creative": {
+                            "effective_object_story_id": "105530352475986_322819866502308"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "paging": {
+            "cursors": {
+              "before": "QVFIU09IcWtwcDk2VGowdjV6dGtiX3p0ckkxX2hsWkVoZAW1rMTEyTHd4UE9PX05wcGZAvTkpLbHdkR0w0UEgtMkQ4Y3R2MU00eVBNbXlTUkY3MFBHTGt5Mnpn",
+              "after": "QVFIU2tfSndkWGJZAcTUwY1hLWXNtSmRoRUZAVZAG9pdnR4blZAmLWZACTGRLQ0VuZAC1XZAi1kWjR5bVp1ekxVWUVwWmx0OVdGU2JWenFGNHV0QjhvQWdNekxGV0FR"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Lấy dữ liệu Campaign": {
+      "main": [
+        [
+          {
+            "node": "Phân Loại & Xử Lý Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Phân Loại & Xử Lý Logic": {
+      "main": [
+        [
+          {
+            "node": "Campain có nhiều nhóm tốt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Nhóm có cost/khách cao",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Chiến dịch cần tắt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Nhóm cần scale",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Nhóm có cost/khách cao1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nhân bản (Tạo bản nháp)": {
+      "main": [
+        [
+          {
+            "node": "Tách ID nhóm mới",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tách ID nhóm mới": {
+      "main": [
+        [
+          {
+            "node": "Tính giờ (16h33 Mai)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tính giờ (16h33 Mai)": {
+      "main": [
+        [
+          {
+            "node": "Set Lịch & Bật Nhóm Mới",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tắt AdSet": {
+      "main": [
+        []
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Lấy dữ liệu Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out": {
+      "main": [
+        [
+          {
+            "node": "Ghi ID Bài QC vào Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Campain có nhiều nhóm tốt": {
+      "main": [
+        [
+          {
+            "node": "Split Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nhóm có cost/khách cao": {
+      "main": [
+        [
+          {
+            "node": "Split Out6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chiến dịch cần tắt": {
+      "main": [
+        [
+          {
+            "node": "Split Out1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nhóm cần scale": {
+      "main": [
+        [
+          {
+            "node": "Split Out2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out1": {
+      "main": [
+        [
+          {
+            "node": "Tắt Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out2": {
+      "main": [
+        [
+          {
+            "node": "Nhân bản (Tạo bản nháp)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter": {
+      "main": [
+        [
+          {
+            "node": "Tắt AdSet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nhóm có cost/khách cao1": {
+      "main": [
+        [
+          {
+            "node": "Split Out5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter1": {
+      "main": [
+        [
+          {
+            "node": "Split Out4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out5": {
+      "main": [
+        [
+          {
+            "node": "Filter1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out6": {
+      "main": [
+        [
+          {
+            "node": "Filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "b2272963-8eae-4905-ab08-36f2d46fcd07",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "854bba70db251d0b7508fec2cc394c7f6a814272acdca024b37efd9a45849f1e"
+  },
+  "id": "ajlUlaPIJQwq5PI2",
+  "tags": []
+}
